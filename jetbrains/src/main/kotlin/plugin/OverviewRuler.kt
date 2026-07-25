@@ -48,7 +48,7 @@ class OverviewRuler : JComponent() {
 
     /** Per-display-row status bytes (0=unchanged, 1=added, 2=removed, 3=changed). */
     var statuses: ByteArray = ByteArray(0)
-        set(value) { field = value; repaint() }
+        set(value) { field = value; bandsDirty = true; repaint() }
 
     /** Number of display rows (= statuses.size). */
     val total: Int get() = statuses.size
@@ -67,6 +67,17 @@ class OverviewRuler : JComponent() {
 
     /** Called when the user clicks the ruler with the target display row index. */
     var onJump: (Int) -> Unit = {}
+
+    // ── cached per-pixel band map ───────────────────────────────────────────────
+    //
+    // The change bands depend only on `statuses` and the component height — not on
+    // scroll position or selection.  We rebuild them (O(total)) only when one of
+    // those changes; a scroll or selection repaint (firstRow/currentIndex) reuses
+    // the cache and stays O(pixels).  This is what keeps scrolling smooth at 1M+ rows.
+    private var cachedLeftBand:  BooleanArray = BooleanArray(0)
+    private var cachedRightBand: BooleanArray = BooleanArray(0)
+    private var cachedHeight: Int = -1
+    private var bandsDirty: Boolean = true
 
     // ── preferred size ─────────────────────────────────────────────────────────
 
@@ -99,18 +110,26 @@ class OverviewRuler : JComponent() {
         val pixels = height
         if (total <= 0 || pixels <= 0) return
 
-        // 1. Build bucket arrays (O(total) time, O(pixels) space)
-        val leftBand  = BooleanArray(pixels)
-        val rightBand = BooleanArray(pixels)
-
-        for (i in 0 until total) {
-            val s = statuses[i].toInt() and 0xFF
-            if (s == 0) continue
-            val y = ((i + 0.5) / total * pixels).toInt()
-                .coerceIn(0, pixels - 1)
-            if (s == 2 || s == 3) leftBand[y]  = true
-            if (s == 1 || s == 3) rightBand[y] = true
+        // 1. Build bucket arrays (O(total) time, O(pixels) space) — but only when
+        //    the data or height changed.  Scroll/selection repaints reuse the cache.
+        if (bandsDirty || cachedHeight != pixels) {
+            val leftBand  = BooleanArray(pixels)
+            val rightBand = BooleanArray(pixels)
+            for (i in 0 until total) {
+                val s = statuses[i].toInt() and 0xFF
+                if (s == 0) continue
+                val y = ((i + 0.5) / total * pixels).toInt()
+                    .coerceIn(0, pixels - 1)
+                if (s == 2 || s == 3) leftBand[y]  = true
+                if (s == 1 || s == 3) rightBand[y] = true
+            }
+            cachedLeftBand  = leftBand
+            cachedRightBand = rightBand
+            cachedHeight    = pixels
+            bandsDirty      = false
         }
+        val leftBand  = cachedLeftBand
+        val rightBand = cachedRightBand
 
         // 2. Paint bands (2 px tall per band — matches VS Code fillRect height=2)
         for (y in 0 until pixels) {

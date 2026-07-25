@@ -56,6 +56,7 @@ import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -177,6 +178,34 @@ public class DiffViewPart extends ViewPart {
      * 1=added, 2=removed, 3=changed).  Length equals {@code displayModel.count}.
      */
     private volatile byte[] rulerStatuses = new byte[0];
+
+    /**
+     * Base per-row status column (0..3) for the whole result, computed once per
+     * comparison (off the UI thread) and reused by every view-mode/sort toggle
+     * so {@link #rebuildDisplayModel} never has to rescan {@link #entries}.
+     */
+    private volatile byte[] cachedStatuses = new byte[0];
+
+    /**
+     * Downsampled overview-ruler change-map — one entry per vertical pixel of the
+     * ruler: bit 0 = red band (removed/changed), bit 1 = green band (added/changed).
+     * Rebuilt only when the ruler height or {@link #rulerStatuses} changes, never
+     * on scroll — this is what keeps scrolling smooth at 1M+ rows (a scroll repaint
+     * is then O(ruler-height), not O(rows)).
+     */
+    private byte[]  rulerBuckets       = new byte[0];
+    private int     rulerBucketsHeight = -1;
+    private boolean rulerBucketsDirty  = true;
+
+    /**
+     * Cache of inline word-diff results keyed by the {@link DiffRow} identity.
+     * Populated lazily by {@link TextCellLabelProvider} so the left and right
+     * cells of a changed row share one {@link WordDiff#compute} call and a
+     * re-scroll over the same row reuses it instead of recomputing on every
+     * repaint.  UI-thread only; cleared on each new comparison.
+     */
+    private final IdentityHashMap<DiffRow, WordDiff.InlineResult> wordDiffCache =
+            new IdentityHashMap<>();
 
     // ------------------------------------------------------------------ //
     //  Comparison state                                                    //
@@ -592,11 +621,15 @@ public class DiffViewPart extends ViewPart {
         DiffBackgroundJob job = new DiffBackgroundJob(
             leftPath, rightPath, opts, sortOpts,
             result -> {
-                // Called on job thread — check gen before dispatching to UI.
+                // Called on the job thread — check gen, then do the heavy per-row
+                // preparation (flat row list + status column) HERE so the UI thread
+                // only has to publish the finished arrays.  No SWT is touched.
                 if (gen != requestGen) return;
                 if (root == null || root.isDisposed()) return;
+                Prepared prepared = prepare(result);
+                if (gen != requestGen) return;
                 root.getDisplay().asyncExec(() -> {
-                    if (!root.isDisposed() && gen == requestGen) displayResult(result);
+                    if (!root.isDisposed() && gen == requestGen) displayResult(prepared);
                 });
             },
             err -> {
@@ -614,29 +647,53 @@ public class DiffViewPart extends ViewPart {
     // ================================================================== //
 
     /**
-     * Display a completed diff result.  Must be called on the UI thread
-     * (typically via {@code asyncExec} from the job callback in
-     * {@link #runComparison}).
+     * A completed diff prepared for display: the flat {@link RowEntry} list, the
+     * per-row status column, and the summary.  Built by {@link #prepare} on the
+     * job thread; contains no SWT state.
      */
-    public void displayResult(DiffResult result) {
-        if (root == null || root.isDisposed()) return;
+    private record Prepared(List<RowEntry> entries, byte[] statuses, DiffSummary summary) {}
 
-        // Build the flat RowEntry list with precomputed 1-based line numbers.
+    /**
+     * Build the flat {@link RowEntry} list (with 1-based line numbers) and the
+     * per-row status column from a raw {@link DiffResult}.
+     *
+     * <p>Runs on the job thread (see {@link #runComparison}); touches no SWT so
+     * the O(n) allocation for a 1–2M-row result never freezes the UI thread.
+     */
+    private static Prepared prepare(DiffResult result) {
         List<DiffRow> rows = result.rows();
-        List<RowEntry> newEntries = new ArrayList<>(rows.size());
+        int n = rows.size();
+        List<RowEntry> newEntries = new ArrayList<>(n);
+        byte[] statuses = new byte[n];
         int lNo = 1, rNo = 1;
-        for (DiffRow row : rows) {
+        for (int i = 0; i < n; i++) {
+            DiffRow row = rows.get(i);
             int leftNo  = (row.left()  != null) ? lNo : 0;
             int rightNo = (row.right() != null) ? rNo : 0;
             newEntries.add(new RowEntry(row, leftNo, rightNo));
             if (row.left()  != null) lNo++;
             if (row.right() != null) rNo++;
+            statuses[i] = statusByte(row.status());
         }
-        entries = newEntries;
-        // A fresh result invalidates any previously expanded folds.
-        expandedFolds.clear();
+        return new Prepared(newEntries, statuses, result.summary());
+    }
 
-        DiffSummary s = result.summary();
+    /**
+     * Publish a prepared diff result.  Must be called on the UI thread
+     * (typically via {@code asyncExec} from the job callback in
+     * {@link #runComparison}).  The heavy per-row work already happened in
+     * {@link #prepare}; this method only wires up UI state.
+     */
+    public void displayResult(Prepared prepared) {
+        if (root == null || root.isDisposed()) return;
+
+        entries        = prepared.entries();
+        cachedStatuses = prepared.statuses();
+        // A fresh result invalidates prior fold expansion and word-diff caching.
+        expandedFolds.clear();
+        wordDiffCache.clear();
+
+        DiffSummary s = prepared.summary();
         summaryLabel.setText(String.format(
             "Total: %,d rows  │  Unchanged: %,d  │  Added: %,d  "
             + "│  Removed: %,d  │  Changed: %,d",
@@ -657,7 +714,10 @@ public class DiffViewPart extends ViewPart {
         if (root == null || root.isDisposed()) return;
         entries = null;
         displayModel = null;
+        cachedStatuses = new byte[0];
+        wordDiffCache.clear();
         rulerStatuses = new byte[0];
+        rulerBucketsDirty = true;
         tableViewer.setItemCount(0);
         redrawRuler();
         summaryLabel.setText("Error: " + message);
@@ -679,14 +739,21 @@ public class DiffViewPart extends ViewPart {
         if (snap == null) {
             displayModel = null;
             rulerStatuses = new byte[0];
+            rulerBucketsDirty = true;
             if (tableViewer != null) tableViewer.setItemCount(0);
             redrawRuler();
             return;
         }
 
-        byte[] statuses = new byte[snap.size()];
-        for (int i = 0; i < snap.size(); i++) {
-            statuses[i] = statusByte(snap.get(i).row().status());
+        // Reuse the status column computed once per comparison (in prepare()).
+        // Only rescan entries in the unexpected case it is missing/stale.
+        byte[] statuses = cachedStatuses;
+        if (statuses == null || statuses.length != snap.size()) {
+            statuses = new byte[snap.size()];
+            for (int i = 0; i < snap.size(); i++) {
+                statuses[i] = statusByte(snap.get(i).row().status());
+            }
+            cachedStatuses = statuses;
         }
 
         DisplayRowModel.ViewMode mode = viewModeFromIndex(viewModeIndex);
@@ -697,6 +764,7 @@ public class DiffViewPart extends ViewPart {
         // Ruler draws in display space: use per-display statuses when the model
         // supplies them (changes/collapsed), else the raw per-row statuses (all).
         rulerStatuses = (m.displayStatuses != null) ? m.displayStatuses : statuses;
+        rulerBucketsDirty = true;   // data changed → ruler buckets must be rebuilt
 
         Table table = tableViewer.getTable();
         tableViewer.setItemCount(m.count);
@@ -753,15 +821,34 @@ public class DiffViewPart extends ViewPart {
         int half = w / 2;
 
         // 1. Change bands (2 px tall), translucent to match the webview canvas.
+        //
+        // Rows are downsampled into one bucket per vertical pixel so a scroll
+        // repaint costs O(ruler-height), not O(rows).  The bucket map is rebuilt
+        // only when the ruler height or the underlying data changed — never while
+        // scrolling (top-index/selection changes reuse the cached buckets below).
+        if (rulerBucketsDirty || rulerBucketsHeight != h) {
+            byte[] buckets = new byte[h];
+            for (int i = 0; i < count; i++) {
+                int s = st[i] & 0xFF;
+                if (s == 0) continue;
+                int y = (int) ((i + 0.5) / count * h);
+                if (y < 0) y = 0;
+                else if (y >= h) y = h - 1;
+                if (s == 2 || s == 3) buckets[y] |= 1; // red   (removed/changed)
+                if (s == 1 || s == 3) buckets[y] |= 2; // green (added/changed)
+            }
+            rulerBuckets       = buckets;
+            rulerBucketsHeight = h;
+            rulerBucketsDirty  = false;
+        }
+
+        byte[] buckets = rulerBuckets;
         gc.setAlpha(217);
-        for (int i = 0; i < count; i++) {
-            int s = st[i] & 0xFF;
-            if (s == 0) continue;
-            int y = (int) ((i + 0.5) / count * h);
-            if (y < 0) y = 0;
-            if (y >= h) y = h - 1;
-            if (s == 2 || s == 3) { gc.setBackground(rulerRed);   gc.fillRectangle(0,    y, half,     2); }
-            if (s == 1 || s == 3) { gc.setBackground(rulerGreen); gc.fillRectangle(half, y, w - half, 2); }
+        for (int y = 0; y < h && y < buckets.length; y++) {
+            int b = buckets[y];
+            if (b == 0) continue;
+            if ((b & 1) != 0) { gc.setBackground(rulerRed);   gc.fillRectangle(0,    y, half,     2); }
+            if ((b & 2) != 0) { gc.setBackground(rulerGreen); gc.fillRectangle(half, y, w - half, 2); }
         }
         gc.setAlpha(255);
 
@@ -1264,7 +1351,16 @@ public class DiffViewPart extends ViewPart {
             StyleRange[] ranges = null;
             if (row.status() == DiffStatus.CHANGED
                     && row.left() != null && row.right() != null) {
-                WordDiff.InlineResult ir = WordDiff.compute(row.left(), row.right());
+                // Cache per row so the left+right cells share one computation and
+                // a re-scroll over this row reuses it (containsKey guards against
+                // recomputing rows whose result is legitimately null).
+                WordDiff.InlineResult ir;
+                if (wordDiffCache.containsKey(row)) {
+                    ir = wordDiffCache.get(row);
+                } else {
+                    ir = WordDiff.compute(row.left(), row.right());
+                    wordDiffCache.put(row, ir);
+                }
                 if (ir != null) {
                     WordDiff.InlineSpan span = leftSide ? ir.left() : ir.right();
                     int len = span.end() - span.start();

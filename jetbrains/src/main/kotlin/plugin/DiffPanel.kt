@@ -142,6 +142,21 @@ class DiffPanel(private val project: Project) : JPanel(BorderLayout()) {
     )
     private var expandedFolds: MutableSet<Int> = mutableSetOf()
 
+    /**
+     * Base per-row status column (0..3) for the current result, computed once
+     * (off the EDT, in [DiffBackgroundTask]) and reused by every view-mode/fold
+     * rebuild so [rebuildDisplayModel] need not rescan the rows on each toggle.
+     */
+    private var statusBytes: ByteArray = ByteArray(0)
+
+    /**
+     * Cache of inline word-diff results keyed by [DiffRow] identity.  Lets the
+     * left+right cells of a changed row share one [WordDiff.computeInline] call
+     * and lets a re-scroll reuse it instead of recomputing on every repaint.
+     * EDT-only; cleared on each new comparison.
+     */
+    private val wordDiffCache = java.util.IdentityHashMap<DiffRow, WordDiff.InlineResult?>()
+
     // ── overview ruler ─────────────────────────────────────────────────
     private val ruler = OverviewRuler()
 
@@ -293,6 +308,8 @@ class DiffPanel(private val project: Project) : JPanel(BorderLayout()) {
 
     fun displayError(message: String) {
         statusLabel.text = "Error: $message"
+        statusBytes = ByteArray(0)
+        wordDiffCache.clear()
         tableModel.setRows(emptyList())
         rebuildDisplayModel()
         revalidate(); repaint()
@@ -300,6 +317,8 @@ class DiffPanel(private val project: Project) : JPanel(BorderLayout()) {
 
     fun displayPlaceholder() {
         statusLabel.text = "Use Tools → Large File Compare to start"
+        statusBytes = ByteArray(0)
+        wordDiffCache.clear()
         tableModel.setRows(emptyList())
         rebuildDisplayModel()
         revalidate(); repaint()
@@ -369,15 +388,19 @@ class DiffPanel(private val project: Project) : JPanel(BorderLayout()) {
         matchIndices    = emptyList()
         currentMatchIdx = -1
         updateFindLabel()
+        statusBytes = ByteArray(0)
+        wordDiffCache.clear()
         val (diffOpts, sortOpt) = currentOptions()
         DiffBackgroundTask(
             project, left, right, diffOpts, sortOpt,
-            onResult = { result -> onResult(result) },
+            onResult = { result, statuses -> onResult(result, statuses) },
             onError  = { msg    -> displayError(msg) }
         ).queue()
     }
 
-    private fun onResult(result: DiffResult) {
+    private fun onResult(result: DiffResult, statuses: ByteArray) {
+        statusBytes = statuses
+        wordDiffCache.clear()
         tableModel.setRows(result.rows)
         expandedFolds.clear()
         rebuildDisplayModel()
@@ -402,12 +425,16 @@ class DiffPanel(private val project: Project) : JPanel(BorderLayout()) {
             2    -> ViewMode.COLLAPSED
             else -> ViewMode.ALL
         }
-        val statusBytes = ByteArray(rows.size) { i ->
-            when (rows[i].status) {
-                DiffStatus.UNCHANGED -> 0
-                DiffStatus.ADDED     -> 1
-                DiffStatus.REMOVED   -> 2
-                DiffStatus.CHANGED   -> 3
+        // Reuse the status column computed once per comparison (in DiffBackgroundTask).
+        // Only rescan the rows in the unexpected case it is missing/stale.
+        if (statusBytes.size != rows.size) {
+            statusBytes = ByteArray(rows.size) { i ->
+                when (rows[i].status) {
+                    DiffStatus.UNCHANGED -> 0
+                    DiffStatus.ADDED     -> 1
+                    DiffStatus.REMOVED   -> 2
+                    DiffStatus.CHANGED   -> 3
+                }
             }
         }
         displayModel = DisplayRowModel.build(
@@ -703,7 +730,15 @@ class DiffPanel(private val project: Project) : JPanel(BorderLayout()) {
                 val absIdx = (tableModel.getMap()?.get(row) ?: row)
                 val dr     = tableModel.getRawRowAt(absIdx)
                 if (dr != null) {
-                    val inline = WordDiff.computeInline(dr.left ?: "", dr.right ?: "")
+                    // Cache per row so left+right cells share one computation and a
+                    // re-scroll reuses it (containsKey guards null results from recompute).
+                    val inline = if (wordDiffCache.containsKey(dr)) {
+                        wordDiffCache[dr]
+                    } else {
+                        WordDiff.computeInline(dr.left ?: "", dr.right ?: "").also {
+                            wordDiffCache[dr] = it
+                        }
+                    }
                     if (inline != null) {
                         val span = if (column == 0) inline.left else inline.right
                         val hl   = if (column == 0) highlightRemoved else highlightAdded

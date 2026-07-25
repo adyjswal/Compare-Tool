@@ -3,6 +3,7 @@ package com.adityakumar.plugin
 import com.adityakumar.engine.Differ
 import com.adityakumar.engine.DiffOptions
 import com.adityakumar.engine.DiffResult
+import com.adityakumar.engine.DiffStatus
 import com.adityakumar.engine.Reader
 import com.adityakumar.engine.Sorter
 import com.adityakumar.engine.SortOptions
@@ -30,7 +31,7 @@ class DiffBackgroundTask(
     private val rightPath: String,
     private val options: DiffOptions = DiffOptions(),
     private val sortOptions: SortOptions? = null,
-    private val onResult: (DiffResult) -> Unit,
+    private val onResult: (DiffResult, ByteArray) -> Unit,
     private val onError: (String) -> Unit
 ) : Task.Backgroundable(project, "Large File Compare: comparing…", true) {
 
@@ -78,8 +79,22 @@ class DiffBackgroundTask(
         indicator.fraction = 0.7
         val result = Differ.diffLines(effectiveLeft, effectiveRight, effectiveOptions)
 
+        // Precompute the per-row status column here (off the EDT) so the UI thread
+        // only has to publish it — avoids an O(rows) scan on the EDT after a large diff.
+        indicator.text = "Preparing…"
+        indicator.fraction = 0.9
+        val rows = result.rows
+        val statusBytes = ByteArray(rows.size) { i ->
+            when (rows[i].status) {
+                DiffStatus.UNCHANGED -> 0
+                DiffStatus.ADDED     -> 1
+                DiffStatus.REMOVED   -> 2
+                DiffStatus.CHANGED   -> 3
+            }
+        }
+
         indicator.fraction = 1.0
-        postToUi { onResult(result) }
+        postToUi { onResult(result, statusBytes) }
     }
 
     private fun postToUi(action: () -> Unit) {
