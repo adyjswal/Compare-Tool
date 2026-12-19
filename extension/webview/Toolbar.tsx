@@ -48,9 +48,6 @@ interface ToolbarProps {
   onCollapseAll?: () => void;
   /** Number of folds present in the current model; used to disable the buttons. */
   foldsCount?: number;
-  /** When true (default), long lines wrap inside each pane; when false, panes scroll horizontally. */
-  wordWrap: boolean;
-  onWordWrapChange: (value: boolean) => void;
 }
 
 export function Toolbar({
@@ -80,8 +77,6 @@ export function Toolbar({
   onExpandAll,
   onCollapseAll,
   foldsCount = 0,
-  wordWrap,
-  onWordWrapChange,
 }: ToolbarProps) {
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
@@ -267,20 +262,6 @@ export function Toolbar({
           />
           Ignore whitespace
         </label>
-      </div>
-
-      <div className="toolbar-group">
-        <div className="view-toggle" role="group" aria-label="Word wrap">
-          <button
-            type="button"
-            className={wordWrap ? "active" : ""}
-            aria-pressed={wordWrap}
-            title="Toggle word wrap — when off, long lines scroll horizontally"
-            onClick={() => onWordWrapChange(!wordWrap)}
-          >
-            ↵ Wrap
-          </button>
-        </div>
       </div>
     </div>
   );

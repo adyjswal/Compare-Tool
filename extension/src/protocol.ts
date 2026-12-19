@@ -144,7 +144,6 @@ export interface PersistedSettings {
   keyEnabled: boolean;
   keyDelimiter: string;
   keyColumn: number;
-  wordWrap: boolean;
 }
 
 /** Host → webview: sent once immediately after the webview posts "ready",

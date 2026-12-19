@@ -55,8 +55,6 @@ export function App() {
   // loaded (getRow depends on it so the memoized panes refresh).
   const [loadTick, setLoadTick] = useState(0);
 
-  const [wordWrap, setWordWrap] = useState(true);
-
   // Find + sort (host round-trips) state.
   const [query, setQuery] = useState("");
   const [caseSensitiveSearch, setCaseSensitiveSearch] = useState(false);
@@ -184,7 +182,6 @@ export function App() {
         setKeyEnabled(s.keyEnabled);
         setKeyDelimiter(s.keyDelimiter);
         setKeyColumn(s.keyColumn);
-        setWordWrap(s.wordWrap);
         return;
       }
     };
@@ -198,9 +195,9 @@ export function App() {
   useEffect(() => {
     getVsCodeApi().postMessage({
       type: "save-settings",
-      settings: { sort, viewMode, ignoreWhitespace, pairChanged, keyEnabled, keyDelimiter, keyColumn, wordWrap },
+      settings: { sort, viewMode, ignoreWhitespace, pairChanged, keyEnabled, keyDelimiter, keyColumn },
     } satisfies SaveSettingsMessage);
-  }, [sort, viewMode, ignoreWhitespace, pairChanged, keyEnabled, keyDelimiter, keyColumn, wordWrap]);
+  }, [sort, viewMode, ignoreWhitespace, pairChanged, keyEnabled, keyDelimiter, keyColumn]);
 
   // Find runs on the host (it holds all the text). Debounced; re-run when the
   // query, case option, regex mode, or the underlying rows (recompute) change.
@@ -577,8 +574,6 @@ export function App() {
         onKeyDelimiterChange={onKeyDelimiterChange}
         keyColumn={keyColumn}
         onKeyColumnChange={onKeyColumnChange}
-        wordWrap={wordWrap}
-        onWordWrapChange={setWordWrap}
       />
       {nav && (
         <NavBar
@@ -607,7 +602,6 @@ export function App() {
         currentIndex={currentIndex === null ? null : displayOf(currentIndex)}
         query={query}
         caseSensitive={caseSensitiveSearch}
-        wordWrap={wordWrap}
       />
     </div>
   );

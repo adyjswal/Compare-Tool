@@ -740,16 +740,3 @@ body {
   color: var(--vscode-menu-selectionForeground, inherit);
   background: var(--vscode-menu-selectionBackground, rgba(90, 93, 94, 0.5));
 }
-
-/* ---- Word-wrap toggle ---- */
-/* Applied to each pane's scroll container when the Wrap button is OFF. */
-.no-wrap {
-  white-space: pre;
-  overflow-x: auto;
-}
-
-/* Ensure row text elements inside a no-wrap pane also stay on one line. */
-.no-wrap .row,
-.no-wrap .cell {
-  white-space: pre;
-}
